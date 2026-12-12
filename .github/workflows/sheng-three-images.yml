@@ -17,6 +17,10 @@ name: sheng three images
 #
 # The workflow lives in the UniXNU core repository and checks the device repository out beside it,
 # exactly the layout board.toml [package] unixnu = "../UniXNU" names.
+#
+# This fork carries one build-tool patch on top of upstream: scripts/patch-xnu-entry-probe.py retries
+# the panic renderer with tighter codegen and leaves panic() unpatched instead of failing when the
+# renderer does not fit the kernel's padding.
 
 on:
   workflow_dispatch:
