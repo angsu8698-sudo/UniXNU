@@ -44,6 +44,16 @@ def main():
     sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'scripts'))
     from unixnu import ramdisk  # noqa: E402
 
+    print(f'payload {len(payload):,} bytes, magic {payload[:8]!r}')
+    header = ramdisk.HEADER.unpack_from(payload, 0)
+    print(f'header magic={header[0]!r} size={header[1]:#x} chunk={header[2]:#x} count={header[3]}')
+    print(f'first entries {[ramdisk.ENTRY.unpack_from(payload, ramdisk.HEADER.size + i * ramdisk.ENTRY.size) for i in range(3)]}')
+    print(f'table end {ramdisk.HEADER.size + header[3] * ramdisk.ENTRY.size}')
+    bad = [i for i in range(header[3])
+           if (lambda e: e[0] < ramdisk.HEADER.size + header[3] * ramdisk.ENTRY.size or e[1] < 8 or e[0] + e[1] > len(payload))(
+               ramdisk.ENTRY.unpack_from(payload, ramdisk.HEADER.size + i * ramdisk.ENTRY.size))]
+    print(f'bad entries {bad[:5]} of {header[3]}')
+
     with tempfile.TemporaryDirectory(prefix='payload-edit-') as name:
         work = Path(name)
         packed = work / 'payload.img'
