@@ -29,8 +29,10 @@ jobs:
       - name: Build BaseTools
         run: |
           cd edk2
-          make -C BaseTools/Source/C -j"$(nproc)"
-          find BaseTools/Source/C/bin -maxdepth 1 -type f -printf '%f %s\n'
+          # Only the Tiano compressor is needed; the full BaseTools build also wants the brotli
+          # submodule, which the sparse checkout intentionally leaves out.
+          make -C BaseTools/Source/C -j"$(nproc)" TianoCompress
+          ls -l BaseTools/Source/C/bin/TianoCompress
 
       - name: Package and publish
         env:
