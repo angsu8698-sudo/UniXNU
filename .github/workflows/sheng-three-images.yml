@@ -171,6 +171,33 @@ jobs:
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
             UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
 
+      # tools/source-lock.json pins FreeBSD to a commit on the moving branch releng/15.1; a cold
+      # "git clone --branch releng/15.1" lands on the current head and prepare-macos-install.py
+      # rejects it. Fetch the pinned commit directly and leave a sparse checkout the script accepts.
+      - name: Stage the pinned ath12k sources
+        run: |
+          set -euo pipefail
+          lock=device/drivers/Ath12kWifi/tools/source-lock.json
+          deps=device/drivers/Ath12kWifi/deps
+          [ -f "$lock" ] || { echo "::error::missing $lock"; exit 1; }
+          url=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1], encoding='utf-8'))['freebsd']['url'])" "$lock")
+          pin=$(python3 -c "import json,sys; print(json.load(open(sys.argv[1], encoding='utf-8'))['freebsd']['commit'])" "$lock")
+          echo "freebsd pin: $pin"
+          if [ -d "$deps/freebsd/.git" ]; then
+            echo "reusing the restored freebsd checkout"
+          else
+            rm -rf "$deps/freebsd"
+            mkdir -p "$deps"
+            git init -q "$deps/freebsd"
+            git -C "$deps/freebsd" remote add origin "$url"
+            git -C "$deps/freebsd" fetch -q --depth 1 --filter=blob:none origin "$pin"
+            git -C "$deps/freebsd" sparse-checkout init --cone
+            git -C "$deps/freebsd" checkout -q --detach FETCH_HEAD
+          fi
+          head=$(git -C "$deps/freebsd" rev-parse HEAD)
+          [ "$head" = "$pin" ] || { echo "::error::freebsd checkout is $head, expected $pin"; exit 1; }
+          echo "freebsd source staged at $head"
+
       - name: Prepare the macOS installation
         working-directory: UniXNU
         run: |
