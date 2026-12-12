@@ -61,10 +61,11 @@ jobs:
       - name: Publish a release with the same files
         env:
           GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
         run: |
           set -euo pipefail
-          gh release delete sheng-stock --yes --cleanup-tag 2>/dev/null || true
+          gh release delete sheng-stock --repo "$REPO" --yes --cleanup-tag 2>/dev/null || true
           files=$(find out -name '*.img' -printf '%p ')
           [ -n "$files" ] || { echo "::error::no image files to publish"; exit 1; }
-          gh release create sheng-stock $files --title "sheng stock partitions" \
+          gh release create sheng-stock $files --repo "$REPO" --title "sheng stock partitions" \
             --notes "Stock boot partitions extracted from the pinned sheng fastboot archive, for slot recovery and layout comparison."
