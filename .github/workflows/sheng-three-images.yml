@@ -20,7 +20,8 @@ name: sheng three images
 #
 # This fork carries one build-tool patch on top of upstream: scripts/patch-xnu-entry-probe.py retries
 # the panic renderer with tighter codegen and leaves panic() unpatched instead of failing when the
-# renderer does not fit the kernel's padding.
+# renderer does not fit the kernel's padding. The device repository ships its own copy of that tool,
+# which "unixnu tree" prefers, so the run relaxes that copy's fit check as well.
 
 on:
   workflow_dispatch:
@@ -220,6 +221,33 @@ jobs:
           done
           echo "::error::QcomIris pinned sources could not be fetched from git.kernel.org"
           exit 1
+
+      # The device repository ships its own copy of the XNU entry-probe tool and "unixnu tree" copies
+      # device scripts last, so that copy overrides the core one. Its panic renderer no longer fits
+      # this kernel's padding (0xa4f bytes into 0xa40) because the diagnostic symbol addresses moved;
+      # keep the entry probes and leave panic() unpatched instead of failing the whole build.
+      - name: Relax the panic renderer fit check
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('device/scripts/patch-xnu-entry-probe.py')
+          if not path.is_file():
+              print('no device copy of the entry probe tool; the core copy handles it')
+              raise SystemExit(0)
+          text = path.read_text()
+          old = "            raise SystemExit(f'panic screen is {len(code):#x} bytes at {load:#x}, the padding ends at {cave_end:#x}')"
+          new = (
+              "            print(f'warning: panic screen is {len(code):#x} bytes at {load:#x}, the padding ends at '\n"
+              "                  f'{cave_end:#x}; leaving panic() unpatched', file=sys.stderr)\n"
+              "            args.kernel.write_bytes(data)\n"
+              "            print(f'patched {args.kernel.name}: stage 1 blue bar, stage 2 magenta bar, {description}')\n"
+              "            return"
+          )
+          if old not in text:
+              raise SystemExit('the device entry probe tool changed; update the panic fit override')
+          path.write_text(text.replace(old, new))
+          print('panic renderer overflow now warns and skips the screen instead of failing')
+          PY
 
       - name: Prepare the macOS installation
         working-directory: UniXNU
