@@ -208,6 +208,12 @@ jobs:
       - name: Build boot.img
         id: build-images
         working-directory: device
+        env:
+          # The Rust Metal bridge is compiled with fat LTO; LLVM's machine outliner then emits
+          # _OUTLINED_FUNCTION_* tail calls (br x23 here) that scripts/rust-pac-rewrite.py refuses
+          # to classify on a cold build. Turning the outliner off keeps every indirect branch a
+          # form the PAC rewriter verifies.
+          RUSTFLAGS: -C llvm-args=-enable-machine-outliner=never
         run: scripts/package.sh --os macos-27 --uefi ../uefi-sheng
 
       - name: Save build cache
