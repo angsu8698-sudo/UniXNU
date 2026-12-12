@@ -198,6 +198,25 @@ jobs:
           [ "$head" = "$pin" ] || { echo "::error::freebsd checkout is $head, expected $pin"; exit 1; }
           echo "freebsd source staged at $head"
 
+      # drivers/QcomIris pulls four pinned kernel files from git.kernel.org with urllib. Fetching
+      # them here first keeps a flaky host out of the middle of the display driver build, retries,
+      # and shows the real error instead of a bare CalledProcessError.
+      - name: Stage the pinned QcomIris sources
+        run: |
+          set -euo pipefail
+          script=device/drivers/QcomIris/tools/fetch-sources.py
+          [ -f "$script" ] || { echo "::warning::no QcomIris source lock in this device revision"; exit 0; }
+          for attempt in 1 2 3 4; do
+            if python3 "$script"; then
+              echo "QcomIris sources ready (attempt $attempt)"
+              exit 0
+            fi
+            echo "::warning::QcomIris fetch attempt $attempt failed"
+            sleep 20
+          done
+          echo "::error::QcomIris pinned sources could not be fetched from git.kernel.org"
+          exit 1
+
       - name: Prepare the macOS installation
         working-directory: UniXNU
         run: |
@@ -218,7 +237,8 @@ jobs:
 
       - name: Save build cache
         continue-on-error: true
-        if: always() && steps.build-images.outcome == 'success'
+        # Saved on failure too: a cold attempt is ~50 minutes of kernel and Rust work.
+        if: always()
         uses: actions/cache/save@v4
         with:
           key: sheng-macos27-build-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
@@ -235,7 +255,8 @@ jobs:
 
       - name: Save kernel compile cache
         continue-on-error: true
-        if: always() && steps.build-images.outcome == 'success'
+        # Saved on failure too: a cold attempt is ~50 minutes of kernel and Rust work.
+        if: always()
         uses: actions/cache/save@v4
         with:
           key: sheng-macos27-kernel-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
