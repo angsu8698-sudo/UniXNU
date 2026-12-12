@@ -186,7 +186,7 @@ def find_call(data, symbols, function, name, occurrence):
     return hits[occurrence - 1]
 
 
-def assemble_c(source, va, workdir, symbols):
+def assemble_c(source, va, workdir, symbols, extra=()):
     """Build a freestanding C file for VA; returns (bytes, load address of the first byte, address of panic_screen).
 
     The linker may start .text a little after VA (it keeps the ELF headers in front), so the
@@ -219,7 +219,7 @@ def assemble_c(source, va, workdir, symbols):
             raise SystemExit('Invalid _boot_progress_panic_text')
         definitions.append(f'-DPANIC_TEXT={text:#x}UL')
     subprocess.run([clang, '--target=aarch64-none-elf', '-ffreestanding', '-fno-builtin', '-fno-stack-protector',
-                    '-mgeneral-regs-only', '-fno-pic', '-mcmodel=tiny', '-Oz', f'-DVINFO={VINFO_VA:#x}UL',
+                    '-mgeneral-regs-only', '-fno-pic', '-mcmodel=tiny', '-Oz', *extra, f'-DVINFO={VINFO_VA:#x}UL',
                     *definitions, f'-I{font_dir}', '-c', source, '-o', obj], check=True)
     script = workdir / 'panic.ld'
     script.write_text('SECTIONS { . = %#x; .text : { *(.text.a_entry) *(.text.a_common) *(.text*) *(.rodata*) } /DISCARD/ : { *(.comment) *(.note*) *(.eh_frame*) *(.ARM.*) } }\n' % va)
@@ -467,20 +467,34 @@ _start:
         PANIC_CAVE = max(CAVES[stage] for _, stage, _ in sites) + CAVE_SIZE
         if word(PANIC_VA) in (0, 0xFFFFFFFF) or any(data[file_offset(PANIC_CAVE):file_offset(PANIC_CAVE_END)]):
             raise SystemExit('panic() or the panic screen padding is not as expected')
-        with tempfile.TemporaryDirectory() as tmp:
-            code, load, entry = assemble_c(ROOT / 'scripts/xnu-panic-screen.c', PANIC_CAVE, Path(tmp), kernel_names)
-            common_entry = panic_common_entry(Path(tmp), code, load)
-        if load + len(code) > PANIC_CAVE_END:
-            raise SystemExit(f'panic screen is {len(code):#x} bytes at {load:#x}, the padding ends at {PANIC_CAVE_END:#x}')
-        if any(data[file_offset(load):file_offset(load) + len(code)]):
-            raise SystemExit(f'Padding at {load:#x} is not empty')
-        data[file_offset(load):file_offset(load) + len(code)] = code
-        struct.pack_into('<I', data, file_offset(PANIC_VA), branch(PANIC_VA, entry))
-        common = kernel_names.get('_panic_trap_to_debugger')
-        if common is None or word(common) in (0, 0xFFFFFFFF):
-            raise SystemExit('Common panic funnel is missing; refuse a partially covered panic screen')
-        struct.pack_into('<I', data, file_offset(common), branch(common, common_entry))
-        description += f', panic screen ({len(code):#x} bytes at {entry:#x}; common funnel at {common:#x})'
+        # The renderer has to fit the padding of this particular kernel build. A different clang or a
+        # shifted diagnostic symbol can add a handful of bytes, so try tighter codegen before giving up
+        # on the screen; the kernel still panics normally without it.
+        variants = [(), ('-falign-functions=1', '-falign-labels=1', '-falign-loops=1'),
+                    ('-fno-jump-tables',), ('-fno-inline',)]
+        fitted = None
+        for extra in variants:
+            with tempfile.TemporaryDirectory() as tmp:
+                code, load, entry = assemble_c(ROOT / 'scripts/xnu-panic-screen.c', PANIC_CAVE, Path(tmp),
+                                               kernel_names, extra)
+                common_entry = panic_common_entry(Path(tmp), code, load)
+            print(f'panic renderer {len(code):#x} bytes at {load:#x} with {list(extra) or ["-Oz"]}; '
+                  f'padding ends at {PANIC_CAVE_END:#x}')
+            if load + len(code) <= PANIC_CAVE_END and not any(data[file_offset(load):file_offset(load) + len(code)]):
+                fitted = (code, load, entry, common_entry)
+                break
+        if fitted is None:
+            print('warning: the panic renderer does not fit this kernel; panic() is left unpatched',
+                  file=sys.stderr)
+        else:
+            code, load, entry, common_entry = fitted
+            data[file_offset(load):file_offset(load) + len(code)] = code
+            struct.pack_into('<I', data, file_offset(PANIC_VA), branch(PANIC_VA, entry))
+            common = kernel_names.get('_panic_trap_to_debugger')
+            if common is None or word(common) in (0, 0xFFFFFFFF):
+                raise SystemExit('Common panic funnel is missing; refuse a partially covered panic screen')
+            struct.pack_into('<I', data, file_offset(common), branch(common, common_entry))
+            description += f', panic screen ({len(code):#x} bytes at {entry:#x}; common funnel at {common:#x})'
     args.kernel.write_bytes(data)
     print(f'patched {args.kernel.name}: stage 1 blue bar, stage 2 magenta bar, {description}')
 
