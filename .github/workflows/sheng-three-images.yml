@@ -48,7 +48,7 @@ on:
         default: "512"
 
 permissions:
-  contents: read
+  contents: write
 
 concurrency:
   group: sheng-three-images-${{ github.ref }}
@@ -248,6 +248,24 @@ jobs:
 
 
 
+      # The payload menu is configured with [boot] timeout = 3 and default = "xnu" (payload.py), which
+      # leaves no time to pick the install entry on a device whose UEFI input is limited to the GPIO
+      # keys. Raise the countdown for this build so the menu can be driven by hand.
+      - name: Raise the boot menu timeout
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          path = Path('device/board.toml')
+          text = path.read_text()
+          if '"timeout"' in text:
+              print('board.toml already sets a payload timeout')
+              raise SystemExit(0)
+          if '["payload"]\n' not in text:
+              raise SystemExit('board.toml has no [payload] table; update this override')
+          text = text.replace('["payload"]\n', '["payload"]\n"timeout" = 30\n', 1)
+          path.write_text(text)
+          print('payload boot menu timeout raised to 30 s')
+          PY
       # The device repository ships its own copy of the XNU entry-probe tool and "unixnu tree" copies
       # device scripts last, so that copy overrides the core one. Its panic renderer no longer fits
       # this kernel's padding (0xa4f bytes into 0xa40) because the diagnostic symbol addresses moved;
@@ -293,6 +311,11 @@ jobs:
           sub=device/drivers/Ath12kWifi
           if [ ! -e "$sub/.git" ]; then
             echo "::warning::no Ath12kWifi submodule checkout; skipping"
+            exit 0
+          fi
+          # Device revisions before the AWDL work do not use board.pci_mrrs at all; leave those alone.
+          if ! grep -q pci_mrrs device/package/WifiProbe.cpp 2>/dev/null; then
+            echo "this device revision does not need pci_mrrs; keeping the recorded submodule"
             exit 0
           fi
           git -C "$sub" fetch -q --depth 1 origin main
@@ -477,6 +500,26 @@ jobs:
           if-no-files-found: warn
           retention-days: 7
 
+      # Artifacts live in blob storage, which a restricted network can reset. A release asset is
+      # served from github.com, so a failed run stays diagnosable even when the artifact link is not.
+      - name: Publish failure logs as a release asset
+        if: failure()
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          mkdir -p fail-logs
+          find UniXNU/out/sheng -path '*/logs/*.log' -exec cp {} fail-logs/ \; 2>/dev/null || true
+          if [ -z "$(ls -A fail-logs)" ]; then
+            echo "::warning::no logs to publish"
+            exit 0
+          fi
+          tar -czf fail-logs.tgz fail-logs
+          tag="build-logs-${{ github.run_id }}"
+          gh release create "$tag" fail-logs.tgz --repo "$REPO" \
+            --title "build logs run ${{ github.run_number }}" \
+            --notes "Failure logs of run ${{ github.run_id }} (${{ github.sha }})." || true
       - name: Remove proprietary inputs
         if: always()
         run: |
