@@ -1,0 +1,350 @@
+name: sheng three images
+
+# Builds the three images on a GitHub-hosted macOS runner, following the sheng
+# macOS lab workflow (UniXNU-sheng/.github/workflows/macos-lab.yml) and
+# UniXNU docs/building.md:
+#   boot.img                  UniXNU boot image (UEFI firmware volume + kernel payload)
+#   sheng-esp.sparse.img      FAT32 ESP: EFI/BOOT/BOOTAA64.EFI (UniXNU menu), its unixnu.toml and Payloads
+#   macos-rootfs.sparse.img   macOS OS + SystemOS + App windows, as an Android sparse image
+#
+# Inputs (Actions -> sheng three images -> Run workflow):
+#   unique_chip_id   8 hex digits, the platform seed of the device. Falls back to the repository
+#                    secret UNIXNU_UNIQUE_CHIP_ID. The same device must keep the same value.
+#   lab_password     initial macOS administrator password. Falls back to UNIXNU_LAB_PASSWORD.
+#
+# Repository secrets (optional, Settings -> Secrets and variables -> Actions):
+#   UNIXNU_UNIQUE_CHIP_ID, UNIXNU_LAB_PASSWORD, UNIXNU_DEVICE_TOKEN (private device repository only)
+#
+# The workflow lives in the UniXNU core repository and checks the device repository out beside it,
+# exactly the layout board.toml [package] unixnu = "../UniXNU" names.
+
+on:
+  workflow_dispatch:
+    inputs:
+      device_repository:
+        description: Device repository (owner/name)
+        type: string
+        default: UniXNU/UniXNU-sheng
+      device_ref:
+        description: Device repository ref
+        type: string
+        default: main
+      unique_chip_id:
+        description: Platform seed, 8 hex digits (empty uses the UNIXNU_UNIQUE_CHIP_ID secret)
+        type: string
+        default: ""
+      lab_password:
+        description: Initial macOS administrator password (empty uses the UNIXNU_LAB_PASSWORD secret)
+        type: string
+        default: ""
+      esp_mib:
+        description: ESP image size in MiB (holds UniXNU.efi plus the payload)
+        type: string
+        default: "512"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sheng-three-images-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: macos-26
+    timeout-minutes: 360
+    env:
+      DEVELOPER_DIR: /Applications/Xcode_26.6.app/Contents/Developer
+      UNIXNU_IPSW_JOBS: 16
+      HOMEBREW_NO_AUTO_UPDATE: 1
+      HOMEBREW_NO_INSTALL_CLEANUP: 1
+      HOMEBREW_NO_ENV_HINTS: 1
+      GITHUB_TOKEN: ${{ github.token }}
+      UNIXNU_UNIQUE_CHIP_ID: ${{ inputs.unique_chip_id || secrets.UNIXNU_UNIQUE_CHIP_ID }}
+      UNIXNU_LAB_PASSWORD: ${{ inputs.lab_password || secrets.UNIXNU_LAB_PASSWORD }}
+      DEVICE_REPOSITORY: ${{ inputs.device_repository }}
+      DEVICE_REF: ${{ inputs.device_ref }}
+      ESP_MIB: ${{ inputs.esp_mib }}
+
+    defaults:
+      run:
+        shell: bash
+
+    steps:
+      - name: Check out UniXNU core
+        uses: actions/checkout@v4
+        with:
+          path: UniXNU
+          submodules: recursive
+
+      - name: Check out the device repository
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.device_repository }}
+          ref: ${{ inputs.device_ref }}
+          path: device
+          submodules: recursive
+          token: ${{ secrets.UNIXNU_DEVICE_TOKEN || github.token }}
+
+      - name: Check out the UEFI firmware
+        uses: actions/checkout@v4
+        with:
+          repository: UniXNU/uefi-sheng
+          ref: 4e782bdcb040f3e5b1754b7f11f28a75e1a98871
+          path: uefi-sheng
+          submodules: false
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.14"
+
+      - name: Check secrets and inputs
+        run: |
+          fail() { echo "::error::$1"; exit 1; }
+          if [[ ! "${UNIXNU_UNIQUE_CHIP_ID:-}" =~ ^[0-9a-fA-F]{8}$ ]]; then
+            fail "Set the unique_chip_id input (or repository secret UNIXNU_UNIQUE_CHIP_ID) to 8 hex digits: the platform seed."
+          fi
+          if [[ -z "${UNIXNU_LAB_PASSWORD:-}" ]]; then
+            fail "Set the lab_password input (or repository secret UNIXNU_LAB_PASSWORD): the initial macOS administrator password."
+          fi
+          if [[ ! "$ESP_MIB" =~ ^[0-9]+$ ]] || (( ESP_MIB < 256 )); then
+            fail "esp_mib must be a whole number of at least 256."
+          fi
+          echo "seed length ok; esp_mib=$ESP_MIB"
+          # The password and the seed must never reach the logs.
+          echo "::add-mask::$UNIXNU_UNIQUE_CHIP_ID"
+          echo "::add-mask::$UNIXNU_LAB_PASSWORD"
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Install host tools
+        run: |
+          brew install dtc llvm lld llvm@22 lld@22 cmake mtools ninja glslang shaderc spirv-tools \
+                       bison pkgconf rustup unifdef openssl@3 zstd blacktop/tap/ipsw
+          {
+            echo "$HOME/.cargo/bin"
+            echo "/opt/homebrew/opt/bison/bin"
+          } >> "$GITHUB_PATH"
+          # The EDK II firmware build uses LLVM 22 through CLANG_BIN; the rest of the build uses Xcode clang.
+          python3 - <<'PY'
+          from pathlib import Path
+          toolchain = Path('uefi-toolchain').resolve()
+          toolchain.mkdir()
+          for name in ('clang', 'llvm-lib', 'llvm-rc', 'lld-link'):
+              package = 'lld@22' if name == 'lld-link' else 'llvm@22'
+              (toolchain / name).symlink_to(Path('/opt/homebrew/opt') / package / 'bin' / name)
+          with Path(__import__('os').environ['GITHUB_ENV']).open('a') as output:
+              output.write('CLANG_BIN=' + str(toolchain) + '/\n')
+          PY
+          rustup toolchain install 1.98.0 --profile minimal --component rust-src
+          sw_vers
+          xcodebuild -version
+          for t in clang make ninja cmake dtc mformat mcopy zstd ipsw; do
+            command -v "$t" >/dev/null || { echo "::error::missing tool: $t"; exit 1; }
+          done
+
+      - name: Restore build cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          key: sheng-macos27-build-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: sheng-macos27-build-v1-${{ runner.os }}-
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/gpu-reference
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/mesa-work
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/adreno-metal-bridge
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/m2v-target
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            device/drivers/Ath12kWifi/deps
+            device/.cache/firmware
+
+      - name: Restore kernel compile cache
+        continue-on-error: true
+        uses: actions/cache/restore@v4
+        with:
+          key: sheng-macos27-kernel-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: sheng-macos27-kernel-v1-${{ runner.os }}-
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/xnu-inputs.json
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
+
+      - name: Prepare the macOS installation
+        working-directory: UniXNU
+        run: |
+          ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
+          ./unixnu fetch --os macos-27
+          python3 ../device/scripts/prepare-macos-install.py
+
+      - name: Build boot.img
+        id: build-images
+        working-directory: device
+        run: scripts/package.sh --os macos-27 --uefi ../uefi-sheng
+
+      - name: Save build cache
+        continue-on-error: true
+        if: always() && steps.build-images.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          key: sheng-macos27-build-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            UniXNU/out/feeds
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/gpu-reference
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/mesa-work
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/adreno-metal-bridge
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/m2v-target
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/mesa-tu-macos27
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/runtime/data.dbr
+            device/drivers/Ath12kWifi/deps
+            device/.cache/firmware
+
+      - name: Save kernel compile cache
+        continue-on-error: true
+        if: always() && steps.build-images.outcome == 'success'
+        uses: actions/cache/save@v4
+        with:
+          key: sheng-macos27-kernel-v1-${{ runner.os }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/xnu-inputs.json
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/xnu-work
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/.cache/fakeroot
+            UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos/tree/build/xnu
+
+      - name: Build macOS root storage
+        working-directory: UniXNU
+        run: |
+          python3 - <<'PY'
+          import subprocess, sys
+          sys.path.insert(0, 'scripts')
+          from unixnu.cli import parser
+          from unixnu.config import Context
+          ctx = Context(parser().parse_args(['build', 'userdata', '-D', '../device', '--os', 'macos-27']))
+          objects = []
+          for window in ctx.board['userdata']['windows']:
+              name = window['name']
+              objects += ['--object', f'{name}.vroot={ctx.tree}/build/verified-root-{name}/hashes.bin']
+          subprocess.run(['./unixnu', 'build', 'userdata', '--os', 'macos-27', *objects], check=True)
+          PY
+
+      - name: Assemble the three images
+        run: |
+          set -euo pipefail
+          TARGET=UniXNU/out/sheng/macos-27.3-26C5035r/sheng_macos
+          for f in "$TARGET/boot/boot.img" "$TARGET/payload/payload.img" "$TARGET/userdata/userdata-root.img"; do
+            [ -f "$f" ] || { echo "::error::missing build output $f"; exit 1; }
+          done
+          EFI=$(find "$TARGET/package/Build/Out" -name UniXNU.efi -type f -print -quit)
+          [ -n "$EFI" ] || { echo "::error::UniXNU.efi was not built"; exit 1; }
+
+          mkdir -p artifacts esp/EFI/BOOT
+          cp "$TARGET/boot/boot.img" artifacts/boot.img
+          cp "$EFI" esp/EFI/BOOT/BOOTAA64.EFI
+
+          # The boot menu config and the payload files come out of the payload FAT volume.
+          MTOOLS_SKIP_CHECK=1 mcopy -i "$TARGET/payload/payload.img" -s -Q -m '::/EFI/UniXNU' esp/EFI/
+          [ -f esp/EFI/UniXNU/unixnu.toml ] || { echo "::error::payload has no EFI/UniXNU/unixnu.toml"; exit 1; }
+
+          # A loader outside the firmware volume: DarwinBoot is a DXE driver built with it.
+          DARWIN=$(find uefi-sheng/Build "$TARGET/package/Build/Out" -name DarwinBoot.efi -type f -print -quit 2>/dev/null || true)
+          if [ -n "$DARWIN" ]; then
+            cp "$DARWIN" esp/EFI/UniXNU/Payloads/DarwinBoot.efi
+            python3 - <<'PY'
+          from pathlib import Path
+          config = Path('esp/EFI/UniXNU/unixnu.toml')
+          text = config.read_text()
+          if '[[driver]]' not in text:
+              text = text.replace('[[entry]]', '[[driver]]\npath = "Payloads/DarwinBoot.efi"\n\n[[entry]]', 1)
+              config.write_text(text)
+          PY
+            echo "ESP carries DarwinBoot.efi and a driver entry"
+          else
+            echo "::warning::DarwinBoot.efi not found; the ESP relies on the firmware volume already flashed in boot.img"
+          fi
+
+          # FAT32 ESP, then the Android sparse container fastboot accepts.
+          MTOOLS_SKIP_CHECK=1 mformat -C -F -T $((ESP_MIB * 2048)) -v SHENGESP -N 53484e47 -i esp.img ::
+          MTOOLS_SKIP_CHECK=1 mcopy -i esp.img -s -Q -m esp/EFI ::
+          python3 UniXNU/scripts/make-android-sparse.py esp.img artifacts/sheng-esp.sparse.img
+          rm -f esp.img
+          rm -rf esp
+
+          # Free the build tree before the root image is expanded beside its sparse copy.
+          rm -rf "$TARGET/tree" "$TARGET/kernel" "$TARGET/package" UniXNU/out/feeds uefi-sheng/Build device/.cache/firmware
+          df -h .
+          python3 UniXNU/scripts/make-android-sparse.py "$TARGET/userdata/userdata-root.img" artifacts/macos-rootfs.sparse.img
+
+          cp "$TARGET/package.manifest.json" artifacts/ 2>/dev/null || true
+          [ -f "$TARGET/userdata/userdata-root.json" ] && cp "$TARGET/userdata/userdata-root.json" artifacts/
+          (cd artifacts && shasum -a 256 boot.img sheng-esp.sparse.img macos-rootfs.sparse.img > SHA256SUMS)
+          # A root image over the artifact size limit travels zstd-compressed; decompress with
+          #   zstd -d macos-rootfs.sparse.img.zst
+          ROOTFS=artifacts/macos-rootfs.sparse.img
+          if (( $(stat -f %z "$ROOTFS") > 9000000000 )); then
+            zstd -T0 -3 --sparse "$ROOTFS" -o "$ROOTFS.zst"
+            rm -f "$ROOTFS"
+            (cd artifacts && shasum -a 256 macos-rootfs.sparse.img.zst >> SHA256SUMS)
+            echo "root image exceeded 9 GB; uploaded macos-rootfs.sparse.img.zst"
+          fi
+          ls -lh artifacts
+          df -h .
+
+      - name: Write the run summary
+        if: always()
+        run: |
+          {
+            echo "## sheng three images"
+            echo
+            echo "| file | size |"
+            echo "| --- | --- |"
+            for f in artifacts/*; do
+              [ -f "$f" ] && printf '| `%s` | %s |\n' "$(basename "$f")" "$(du -h "$f" | cut -f1)"
+            done
+            echo
+            echo "Flash: \`fastboot flash boot_<slot> boot.img\`, \`fastboot flash userdata macos-rootfs.sparse.img\`."
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload boot.img and ESP
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-boot-and-esp
+          path: |
+            artifacts/boot.img
+            artifacts/sheng-esp.sparse.img
+            artifacts/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload macOS rootfs
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-macos-rootfs
+          path: |
+            artifacts/macos-rootfs.sparse.img*
+            artifacts/userdata-root.json
+            artifacts/package.manifest.json
+            artifacts/SHA256SUMS
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Upload failure logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: sheng-build-logs
+          path: |
+            UniXNU/out/sheng/*/*/logs/*.log
+            UniXNU/out/sheng/*/*/tree/build/adreno-metal-bridge/build-*.log
+            UniXNU/out/sheng/*/*/tree/build/prime-list.*
+            UniXNU/out/sheng/*/*/tree/build/sheng-source-storage/*.log
+          if-no-files-found: warn
+          retention-days: 7
+
+      - name: Remove proprietary inputs
+        if: always()
+        run: |
+          rm -rf UniXNU/out/ipsw UniXNU/out/feeds device/.cache/firmware \
+                 UniXNU/out/*/tree/.cache/firmware UniXNU/out/*/payload/data-skip-setup-* \
+                 UniXNU/out/*/*/*/tree/.cache/firmware UniXNU/out/*/*/*/payload/data-skip-setup-*
+          rm -f "$RUNNER_TEMP/data.dbr" "$RUNNER_TEMP/data-grow.dbr"
