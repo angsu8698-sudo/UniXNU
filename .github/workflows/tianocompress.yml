@@ -24,7 +24,7 @@ jobs:
         run: |
           git clone --depth 1 --filter=blob:none --sparse https://github.com/tianocore/edk2.git edk2
           cd edk2
-          git sparse-checkout set BaseTools
+          git sparse-checkout set BaseTools MdePkg
 
       - name: Build BaseTools
         run: |
