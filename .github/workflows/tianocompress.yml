@@ -1,0 +1,47 @@
+name: tianocompress
+
+# Builds the EDK II BaseTools TianoCompress host tool and publishes it as a release asset.
+# The UniXNU payload is a UNXNFAT1 container whose 1 MiB chunks are Tiano-compressed, so editing
+# EFI/UniXNU/unixnu.toml off a device needs exactly this compressor.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential uuid-dev python3 nasm
+
+      - name: Fetch EDK II
+        run: |
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/tianocore/edk2.git edk2
+          cd edk2
+          git sparse-checkout set BaseTools
+
+      - name: Build BaseTools
+        run: |
+          cd edk2
+          make -C BaseTools/Source/C -j"$(nproc)"
+          find BaseTools/Source/C/bin -maxdepth 1 -type f -printf '%f %s\n'
+
+      - name: Package and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          tool=edk2/BaseTools/Source/C/bin/TianoCompress
+          test -x "$tool" || { echo "::error::TianoCompress was not built"; exit 1; }
+          tar -czf tianocompress.tgz -C "$(dirname "$tool")" TianoCompress
+          gh release delete tianocompress --repo "$REPO" --yes --cleanup-tag 2>/dev/null || true
+          gh release create tianocompress tianocompress.tgz --repo "$REPO" \
+            --title "TianoCompress (EDK II BaseTools)" \
+            --notes "Host TianoCompress built from tianocore/edk2 BaseTools for editing UNXNFAT1 payloads."
