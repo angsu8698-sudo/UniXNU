@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   fetch:
@@ -55,3 +55,16 @@ jobs:
           path: out/
           if-no-files-found: error
           retention-days: 3
+
+      # Artifacts are served from blob storage, which a restricted network can reset; a release asset
+      # lives on github.com and can also be fetched through the public mirrors.
+      - name: Publish a release with the same files
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          gh release delete sheng-stock --yes --cleanup-tag 2>/dev/null || true
+          files=$(find out -name '*.img' -printf '%p ')
+          [ -n "$files" ] || { echo "::error::no image files to publish"; exit 1; }
+          gh release create sheng-stock $files --title "sheng stock partitions" \
+            --notes "Stock boot partitions extracted from the pinned sheng fastboot archive, for slot recovery and layout comparison."
