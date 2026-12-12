@@ -203,27 +203,6 @@ jobs:
           [ "$head" = "$pin" ] || { echo "::error::freebsd checkout is $head, expected $pin"; exit 1; }
           echo "freebsd source staged at $head"
 
-      # package/WifiProbe.cpp in the device repository uses board.pci_mrrs, but the Ath12kWifi
-      # submodule pointer recorded there predates the header that declares it, so the cold build
-      # stops on "no member named 'pci_mrrs' in 'nw_board'". Follow the submodule's main branch,
-      # which carries the matching nw_abi.h.
-      - name: Align the Ath12kWifi submodule with its header
-        run: |
-          set -euo pipefail
-          sub=device/drivers/Ath12kWifi
-          if [ ! -d "$sub/.git" ]; then
-            echo "::warning::no Ath12kWifi submodule checkout; skipping"
-            exit 0
-          fi
-          if grep -q pci_mrrs "$sub/include/nw_abi.h" 2>/dev/null; then
-            echo "nw_abi.h already declares pci_mrrs"
-            exit 0
-          fi
-          git -C "$sub" fetch -q --depth 1 origin main
-          git -C "$sub" checkout -q FETCH_HEAD
-          grep -q pci_mrrs "$sub/include/nw_abi.h" || { echo "::error::Ath12kWifi main still lacks pci_mrrs"; exit 1; }
-          echo "Ath12kWifi submodule now at $(git -C "$sub" rev-parse --short HEAD)"
-
 
       # drivers/QcomIris pulls four pinned kernel files from git.kernel.org with urllib. Fetching
       # them here first keeps a flaky host out of the middle of the display driver build, retries,
@@ -268,6 +247,7 @@ jobs:
           PY
 
 
+
       # The device repository ships its own copy of the XNU entry-probe tool and "unixnu tree" copies
       # device scripts last, so that copy overrides the core one. Its panic renderer no longer fits
       # this kernel's padding (0xa4f bytes into 0xa40) because the diagnostic symbol addresses moved;
@@ -301,6 +281,30 @@ jobs:
           ./unixnu defconfig sheng_macos_defconfig -D ../device --os macos-27
           ./unixnu fetch --os macos-27
           python3 ../device/scripts/prepare-macos-install.py
+
+      # Runs after unixnu fetch, which resets every submodule to the recorded gitlink.
+      # package/WifiProbe.cpp in the device repository uses board.pci_mrrs, but the Ath12kWifi
+      # submodule pointer recorded there predates the header that declares it, so the cold build
+      # stops on "no member named 'pci_mrrs' in 'nw_board'". Follow the submodule's main branch,
+      # which carries the matching nw_abi.h.
+      - name: Align the Ath12kWifi submodule with its header
+        run: |
+          set -euo pipefail
+          sub=device/drivers/Ath12kWifi
+          if [ ! -e "$sub/.git" ]; then
+            echo "::warning::no Ath12kWifi submodule checkout; skipping"
+            exit 0
+          fi
+          git -C "$sub" fetch -q --depth 1 origin main
+          git -C "$sub" checkout -q FETCH_HEAD
+          header="$sub/include/nw_abi.h"
+          grep -q pci_mrrs "$header" || { echo "::error::Ath12kWifi main lacks pci_mrrs"; exit 1; }
+          # `unixnu release` runs update_submodules again; a submodule with tracked changes is left
+          # alone, so a one-line note keeps this checkout in place for the build that follows.
+          grep -q 'unixnu CI pin' "$header" || printf '\n/* unixnu CI pin: follow Ath12kWifi main until the device gitlink catches up */\n' >> "$header"
+          git -C "$sub" status --porcelain | head -3
+          echo "Ath12kWifi at $(git -C "$sub" rev-parse --short HEAD)"
+
 
       - name: Build boot.img
         id: build-images
