@@ -222,6 +222,30 @@ jobs:
           echo "::error::QcomIris pinned sources could not be fetched from git.kernel.org"
           exit 1
 
+      # The stock sheng ABL only starts a header-v4 image, and it refuses the 4096-byte signature
+      # region mkbootimg.py writes for v4 by default with "Failed to load/authenticate boot image:
+      # Load Error". The stock boot.img carries header_version 4 with signature_size 0, and the
+      # erhai device record documents the same acceptance rule. scripts/unixnu/bootimg.py already
+      # verifies the v3/v4 layout, so only the device config and the signature constant change.
+      - name: Switch the boot image to header v4 with an empty signature region
+        run: |
+          python3 - <<'PY'
+          from pathlib import Path
+          toml = Path('uefi-sheng/Resources/Configs/sheng.toml')
+          text = toml.read_text()
+          if 'header_version = 0' not in text:
+              raise SystemExit('sheng.toml no longer sets header_version = 0; update this override')
+          toml.write_text(text.replace('header_version = 0', 'header_version = 4', 1))
+          script = Path('uefi-sheng/Resources/Scripts/mkbootimg.py')
+          source = script.read_text()
+          old = 'BOOT_IMAGE_V4_SIGNATURE_SIZE = 4096'
+          if old not in source:
+              raise SystemExit('mkbootimg.py signature constant changed; update this override')
+          script.write_text(source.replace(old, 'BOOT_IMAGE_V4_SIGNATURE_SIZE = 0', 1))
+          print('boot image: header v4, signature_size 0, payload in the boot ramdisk')
+          PY
+
+
       # The device repository ships its own copy of the XNU entry-probe tool and "unixnu tree" copies
       # device scripts last, so that copy overrides the core one. Its panic renderer no longer fits
       # this kernel's padding (0xa4f bytes into 0xa40) because the diagnostic symbol addresses moved;
