@@ -1,0 +1,57 @@
+name: sheng stock images
+
+# Pulls the stock boot images out of the pinned sheng fastboot archive on a hosted runner, where the
+# 7.6 GB download is fast, and publishes only the few hundred MB of partitions that are needed to
+# restore a slot or to compare against the UniXNU layout.
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  fetch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - name: Download the pinned fastboot archive
+        run: |
+          set -euo pipefail
+          URL='https://bkt-sgp-miui-ota-update-alisgp.oss-ap-southeast-1.aliyuncs.com/OS3.0.305.0.WNXMIXM/sheng_global_images_OS3.0.305.0.WNXMIXM_20260914.0000.00_16.0_global_31450b6677.tgz'
+          curl -fL --retry 5 --retry-all-errors --retry-delay 5 -o rom.tgz "$URL"
+          ls -l rom.tgz
+          sha256sum rom.tgz
+
+      - name: Extract the boot partitions
+        run: |
+          set -euo pipefail
+          mkdir -p out
+          tar -xzf rom.tgz -C out --wildcards \
+            '*/images/boot.img' '*/images/vendor_boot.img' '*/images/init_boot.img' \
+            '*/images/vbmeta.img' '*/images/dtbo.img' '*/flash-all.sh' 2>/dev/null || true
+          find out -type f -printf '%p %s\n' | sort
+
+      - name: Show the stock boot header
+        run: |
+          set -euo pipefail
+          boot=$(find out -name boot.img | head -1)
+          [ -n "$boot" ] || { echo "::error::no boot.img in the archive"; exit 1; }
+          python3 - "$boot" <<'PY'
+          import struct, sys
+          data = open(sys.argv[1], 'rb').read()
+          print('path', sys.argv[1], 'bytes', len(data))
+          print('magic', data[:8])
+          fields = struct.unpack('<8s10I', data[:48])
+          names = ['magic','kernel_size','kernel_addr','ramdisk_size','ramdisk_addr','second_size',
+                   'second_addr','tags_addr','page_size','header_version','os_version']
+          for n, v in zip(names, fields):
+              print(f'{n:16} {v:#x}' if isinstance(v, int) else f'{n:16} {v}')
+          PY
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sheng-stock-images
+          path: out/
+          if-no-files-found: error
+          retention-days: 3
