@@ -1,0 +1,72 @@
+name: payload edit
+
+# Rebuilds only the UniXNU payload of an existing boot image, with the macOS install menu entry as
+# the default so the device boots it without a keyboard. The payload is a UNXNFAT1 container
+# (TianoCompress chunks around a FAT volume), so this runs on Linux where the EDK II BaseTools
+# compressor can be built; the image itself is downloaded from the successful build run.
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_run:
+        description: Run id that produced sheng-boot-and-esp
+        type: string
+        default: "48943146204"
+      default_entry:
+        description: Menu default entry (id or index)
+        type: string
+        default: "1"
+      timeout_seconds:
+        description: Menu timeout in seconds once input exists
+        type: string
+        default: "0"
+
+permissions:
+  contents: write
+  actions: read
+
+jobs:
+  edit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential uuid-dev mtools
+
+      - name: Build TianoCompress
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --filter=blob:none --sparse https://github.com/tianocore/edk2.git edk2
+          cd edk2
+          git sparse-checkout set BaseTools MdePkg
+          make -C BaseTools/Source/C -j"$(nproc)" TianoCompress
+          ls -l BaseTools/Source/C/bin/TianoCompress
+          echo "$PWD/BaseTools/Source/C/bin" >> "$GITHUB_PATH"
+
+      - name: Fetch the built boot image
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh run download "${{ inputs.source_run }}" --repo "${{ github.repository }}" \
+            -n sheng-boot-and-esp -D art
+          ls -l art
+
+      - name: Rewrite the menu defaults
+        run: |
+          python3 scripts/edit-payload.py art/boot.img out/payload.img \
+            --default "${{ inputs.default_entry }}" --timeout "${{ inputs.timeout_seconds }}"
+
+      - name: Publish the payload
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          gh release delete payload-edited --repo "$REPO" --yes --cleanup-tag 2>/dev/null || true
+          gh release create payload-edited out/payload.img --repo "$REPO" \
+            --title "edited UniXNU payload" \
+            --notes "Payload of run ${{ inputs.source_run }} with default entry ${{ inputs.default_entry }} and timeout ${{ inputs.timeout_seconds }}."
